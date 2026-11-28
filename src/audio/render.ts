@@ -9,19 +9,43 @@
 import type { Clip, MaterialMeta, TimelineDoc } from './types';
 import { clipLength } from './types';
 import { checkClipIntegrity, programLength } from './timeline';
+import { FadeGainEvaluator, buildClipFadePlans, type ClipFadePlan } from './crossfade';
 
 export interface RenderResult {
   pcm: Float32Array;
-  /** 最大绝对幅值（浮点） */
+  /** 最大绝对幅值（浮点，读取实际渲染 PCM，不用波形概览代替） */
   peak: number;
   /** 峰值出现的样本位置 */
   peakAt: number;
   /** 是否超出 16 位 PCM 可表示范围（|peak| > 1） */
   overrange: boolean;
   lengthSamples: number;
+  /** 本次渲染淡化增益的实际计算成本（解析求值/三角求值/节点数） */
+  fadeCost: { analyticCalls: number; trigEvaluations: number; lutNodes: number };
 }
 
 export type PcmLookup = (materialId: string) => Float32Array;
+
+/**
+ * 计算某个片段在局部样本 k 处的淡化乘益。
+ * 不变量保证同一片段的活动淡化窗互不相交（相碰即被引擎拒绝），
+ * 因此这里至多命中一个计划；即便防御性相乘，也不会出现“悄悄复乘”。
+ * 淡化窗完全落在片段节目区间内，源下标 sourceStart+k 永不越出裁切范围。
+ */
+function fadeMultiplierAt(
+  plans: ClipFadePlan[] | undefined,
+  programSample: number,
+  evaluator: FadeGainEvaluator,
+): number {
+  if (!plans || plans.length === 0) return 1;
+  let mul = 1;
+  for (const p of plans) {
+    if (programSample < p.start || programSample >= p.end) continue;
+    const j = programSample - p.start;
+    mul *= evaluator.gainAt(p.curve, p.side, j, p.windowSamples);
+  }
+  return mul;
+}
 
 /** 简单的代次令牌：工程切换/再次编辑时作废旧任务 */
 export class TaskToken {
@@ -46,6 +70,8 @@ export function renderProgram(doc: TimelineDoc, pcmOf: PcmLookup): RenderResult 
   const length = programLength(doc);
   const out = new Float32Array(length);
   const matLen = new Map(doc.materials.map((m) => [m.id, m.sampleCount]));
+  const fadePlans = buildClipFadePlans(doc);
+  const evaluator = new FadeGainEvaluator();
 
   for (const clip of doc.clips) {
     const src = pcmOf(clip.materialId);
@@ -54,8 +80,11 @@ export function renderProgram(doc: TimelineDoc, pcmOf: PcmLookup): RenderResult 
       throw new Error(`素材 ${clip.materialId} 的 PCM 未就绪或长度不符`);
     }
     const len = clipLength(clip);
+    const plans = fadePlans.get(clip.id);
     for (let k = 0; k < len; k += 1) {
-      out[clip.start + k] += src[clip.sourceStart + k] * clip.gain;
+      // 只读取 [sourceStart, sourceEnd) 内的源样本；淡化窗外乘益为 1
+      const fade = fadeMultiplierAt(plans, clip.start + k, evaluator);
+      out[clip.start + k] += src[clip.sourceStart + k] * clip.gain * fade;
     }
   }
 
@@ -68,7 +97,18 @@ export function renderProgram(doc: TimelineDoc, pcmOf: PcmLookup): RenderResult 
       peakAt = i;
     }
   }
-  return { pcm: out, peak, peakAt, overrange: peak > 1, lengthSamples: length };
+  return {
+    pcm: out,
+    peak,
+    peakAt,
+    overrange: peak > 1,
+    lengthSamples: length,
+    fadeCost: {
+      analyticCalls: evaluator.analyticCalls,
+      trigEvaluations: evaluator.trigEvaluations,
+      lutNodes: evaluator.lutNodes,
+    },
+  };
 }
 
 /**
@@ -88,6 +128,8 @@ export async function renderProgramAsync(
   const out = new Float32Array(length);
   const matLen = new Map(doc.materials.map((m) => [m.id, m.sampleCount]));
   const clips: Clip[] = doc.clips;
+  const fadePlans = buildClipFadePlans(doc);
+  const evaluator = new FadeGainEvaluator();
   const BATCH = 8;
 
   for (let b = 0; b < clips.length; b += BATCH) {
@@ -98,8 +140,10 @@ export async function renderProgramAsync(
       const total = matLen.get(clip.materialId)!;
       if (src.length < total) throw new Error(`素材 ${clip.materialId} 的 PCM 未就绪`);
       const len = clipLength(clip);
+      const plans = fadePlans.get(clip.id);
       for (let k = 0; k < len; k += 1) {
-        out[clip.start + k] += src[clip.sourceStart + k] * clip.gain;
+        const fade = fadeMultiplierAt(plans, clip.start + k, evaluator);
+        out[clip.start + k] += src[clip.sourceStart + k] * clip.gain * fade;
       }
     }
     onProgress?.(Math.min(b + BATCH, clips.length), clips.length);
@@ -115,7 +159,18 @@ export async function renderProgramAsync(
       peakAt = i;
     }
   }
-  return { pcm: out, peak, peakAt, overrange: peak > 1, lengthSamples: length };
+  return {
+    pcm: out,
+    peak,
+    peakAt,
+    overrange: peak > 1,
+    lengthSamples: length,
+    fadeCost: {
+      analyticCalls: evaluator.analyticCalls,
+      trigEvaluations: evaluator.trigEvaluations,
+      lutNodes: evaluator.lutNodes,
+    },
+  };
 }
 
 /**

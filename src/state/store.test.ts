@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { WorkbenchStore, OverrangeError } from './store';
 import { ConflictError, _resetDbPromise } from '../db/indexeddb';
 import { generatePulseMaterial } from '../audio/generator';
-import { parseWav } from '../audio/wav';
+import { parseWav, encodeWav16, decodeWav16 } from '../audio/wav';
 import { renderProgram } from '../audio/render';
 import { SAMPLE_RATE } from '../audio/types';
 
@@ -205,5 +205,120 @@ describe('保存、多标签冲突与刷新恢复', () => {
     };
     const { saveProject } = await import('../db/indexeddb');
     await expect(saveProject(record, 1)).rejects.toBeInstanceOf(ConflictError);
+  });
+});
+
+describe('交叉淡化端到端：切换/改长/撤销/旁路/导出始终对应同一效果状态', () => {
+  const N = SR; // 1s 重叠窗
+  async function setupOverlap(): Promise<WorkbenchStore> {
+    const store = await newStore();
+    await store.createNewProject('淡化端到端');
+    // 两路恒 0.4 素材（4s），重叠内混合峰值 <1，可直接导出
+    const pcm = new Float32Array(4 * SR).fill(0.4);
+    const matA = { id: 'm_a', name: 'A', kind: 'voice' as const, sampleCount: pcm.length, createdAt: 1, pcm };
+    const matB = { id: 'm_b', name: 'B', kind: 'voice' as const, sampleCount: pcm.length, createdAt: 2, pcm };
+    await store.addMaterial(matA);
+    await store.addMaterial(matB);
+    expect(store.addTrack('主轨', '#4f8cff').ok).toBe(true);
+    const trackId = store.getSnapshot().doc.tracks[0].id;
+    expect(
+      store.createClip({ trackId, materialId: 'm_a', sourceStart: 0, sourceEnd: 4 * SR, start: 0, gain: 1 }).ok,
+    ).toBe(true);
+    expect(
+      store.createClip({
+        trackId, materialId: 'm_b', sourceStart: 0, sourceEnd: 4 * SR, start: 3 * SR, gain: 1,
+      }).ok,
+    ).toBe(true); // B 从 3s 进入，与 A 形成 [3s,4s) 的 1s 重叠
+    return store;
+  }
+
+  it('建效果→切曲线→改窗长→撤销两次，导出 WAV 与当前效果状态逐样本一致', async () => {
+    const store = await setupOverlap();
+    const doc = store.getSnapshot().doc;
+    const idA = doc.clips.find((c) => c.materialId === 'm_a')!.id;
+    const idB = doc.clips.find((c) => c.materialId === 'm_b')!.id;
+
+    const created = store.createCrossfade({
+      firstClipId: idA, secondClipId: idB, curve: 'equalPower', windowSamples: N,
+    });
+    expect(created.ok).toBe(true);
+    const xfId = store.getSnapshot().doc.crossfades[0].id;
+    expect(store.getSnapshot().doc.crossfades[0].effectVersion).toBe(1);
+
+    // 切换曲线 + 改窗长，修订号递增
+    expect(store.setCrossfadeCurve(xfId, 'linear').ok).toBe(true);
+    expect(store.setCrossfadeWindow(xfId, N / 2).ok).toBe(true);
+    let xf = store.getSnapshot().doc.crossfades[0];
+    expect(xf.curve).toBe('linear');
+    expect(xf.windowSamples).toBe(N / 2);
+    expect(xf.effectVersion).toBe(3);
+
+    // 撤销两次 => 回到等功率、整窗、v1
+    store.undo();
+    store.undo();
+    xf = store.getSnapshot().doc.crossfades[0];
+    expect(xf.curve).toBe('equalPower');
+    expect(xf.windowSamples).toBe(N);
+    expect(xf.effectVersion).toBe(1);
+
+    // 导出复核：WAV 必须等于按当前文档（当前效果状态）渲染的结果。
+    // 两者都走同一个 16 位量化器并用 decodeWav16（统一 /32768）回读，逐样本严格相等；
+    // 不用 parseWav 的 /32767 正值归一化（那是导入通用 WAV 的语义，与本工具编码器不对称）
+    const currentDoc = store.getSnapshot().doc;
+    const expected = renderProgram(currentDoc, store.pcmOf);
+    const outcome = store.exportWav();
+    const exported = decodeWav16(await outcome.blob.arrayBuffer());
+    const expectedQuantized = decodeWav16(encodeWav16(expected.pcm));
+    expect(exported.length).toBe(expectedQuantized.length);
+    for (let i = 0; i < expectedQuantized.length; i += 1) {
+      expect(exported[i]).toBe(expectedQuantized[i]);
+    }
+    // 重叠中部为等功率混合 ≈0.5657，而非旁路硬切的 0.8
+    const mid = 3 * SR + N / 2;
+    expect(expected.pcm[mid]).toBeCloseTo(0.4 * Math.SQRT2, 4);
+  });
+
+  it('旁路声音与淡化声音不同；取消旁路恢复；拖动消灭重叠被整次拒绝且效果状态保留', async () => {
+    const store = await setupOverlap();
+    const doc = store.getSnapshot().doc;
+    const idA = doc.clips.find((c) => c.materialId === 'm_a')!.id;
+    const idB = doc.clips.find((c) => c.materialId === 'm_b')!.id;
+    expect(
+      store.createCrossfade({ firstClipId: idA, secondClipId: idB, curve: 'equalPower', windowSamples: N }).ok,
+    ).toBe(true);
+    const xfId = store.getSnapshot().doc.crossfades[0].id;
+    const mid = 3 * SR + N / 2;
+
+    const fadedPcm = renderProgram(store.getSnapshot().doc, store.pcmOf).pcm;
+    expect(store.setCrossfadeBypassed(xfId, true).ok).toBe(true);
+    const bypassedPcm = renderProgram(store.getSnapshot().doc, store.pcmOf).pcm;
+    expect(bypassedPcm[mid]).toBeCloseTo(0.8, 5); // 旁路：两路满增益相加
+    expect(fadedPcm[mid]).toBeCloseTo(0.4 * Math.SQRT2, 4); // 淡化
+    expect(bypassedPcm[mid]).not.toBeCloseTo(fadedPcm[mid], 4);
+
+    // 取消旁路恢复同一效果
+    expect(store.setCrossfadeBypassed(xfId, false).ok).toBe(true);
+    const restored = renderProgram(store.getSnapshot().doc, store.pcmOf).pcm;
+    expect(restored[mid]).toBeCloseTo(fadedPcm[mid], 6);
+
+    // 把 B 拖到与 A 不再重叠（移到 5s）=> 引擎整次拒绝，效果与文档保持原样
+    const before = JSON.stringify(store.getSnapshot().doc);
+    const move = store.moveClip(idB, 5 * SR);
+    expect(move.ok).toBe(false);
+    expect(JSON.stringify(store.getSnapshot().doc)).toBe(before);
+    expect(store.getSnapshot().doc.crossfades).toHaveLength(1);
+  });
+
+  it('效果编辑同样 bump 代次：在途渲染令牌被取消，旧结果不得回写当前曲线', async () => {
+    const store = await setupOverlap();
+    const doc = store.getSnapshot().doc;
+    const idA = doc.clips.find((c) => c.materialId === 'm_a')!.id;
+    const idB = doc.clips.find((c) => c.materialId === 'm_b')!.id;
+    const { token, generation } = store.issueToken();
+    expect(
+      store.createCrossfade({ firstClipId: idA, secondClipId: idB, curve: 'linear', windowSamples: N }).ok,
+    ).toBe(true);
+    expect(token.isCancelled).toBe(true);
+    expect(store.isStale(generation)).toBe(true);
   });
 });

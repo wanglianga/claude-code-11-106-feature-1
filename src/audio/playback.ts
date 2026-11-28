@@ -10,6 +10,7 @@
  */
 import { Clip, SAMPLE_RATE, TimelineDoc, clipLength } from './types';
 import { PcmLookup } from './render';
+import { FadeGainEvaluator, buildClipFadePlans, type ClipFadePlan } from './crossfade';
 
 export interface PlaybackHandle {
   stop: () => void;
@@ -17,6 +18,62 @@ export interface PlaybackHandle {
 }
 
 let sessionSeq = 0;
+
+/**
+ * 把一个片段的全部淡化窗调度到专属 GainNode 的 AudioParam 上。
+ *
+ * 与离线渲染共用同一个 FadeGainEvaluator（同一条 129 节点分段线性 LUT），
+ * 每个淡化窗在 129 个归一化节点时刻写断点、节点间用 linearRamp 线性插值，
+ * 因此试听曲线与导出曲线是同一份参数、同一张表；窗外增益回到 1。
+ * 从淡化窗中间开始播放时，起点值取播放头所在样本的真实增益，避免自动化跳变。
+ */
+function scheduleClipFades(
+  node: GainNode,
+  plans: ClipFadePlan[] | undefined,
+  evaluator: FadeGainEvaluator,
+  startCtxTime: number,
+  fromSample: number,
+): void {
+  if (!plans || plans.length === 0) return;
+  const param = node.gain;
+  const toTime = (programSample: number): number =>
+    startCtxTime + (programSample - fromSample) / SAMPLE_RATE;
+
+  // 起点基线：播放头处该片段的实际淡化乘益（窗外为 1）
+  let baseline = 1;
+  for (const p of plans) {
+    if (fromSample >= p.start && fromSample < p.end) {
+      baseline = evaluator.gainAt(p.curve, p.side, fromSample - p.start, p.windowSamples);
+    }
+  }
+  param.setValueAtTime(baseline, startCtxTime);
+
+  for (const p of plans) {
+    if (p.end <= fromSample) continue; // 整个窗都在播放头之前，无需调度
+    // 长窗用 129 个归一化节点；窗样本数不足 129 时退化为每样本一个点，
+    // 避免多个节点映射到同一样本时刻而向 AudioParam 写重复时间事件
+    const count = Math.min(evaluator.lutNodes, p.windowSamples);
+    let firstEvent = true;
+    let lastSample = -1;
+    for (let k = 0; k < count; k += 1) {
+      // 等距映射到窗内整数样本，必含首尾 j=0 与 j=N-1
+      const j = count === 1 ? 0 : Math.round((k * (p.windowSamples - 1)) / (count - 1));
+      const programSample = p.start + j;
+      if (programSample < fromSample || programSample === lastSample) continue; // 跳过过去时刻与重复样本
+      lastSample = programSample;
+      const g = evaluator.gainAt(p.curve, p.side, j, p.windowSamples);
+      const t = toTime(programSample);
+      if (firstEvent) {
+        param.setValueAtTime(g, t);
+        firstEvent = false;
+      } else {
+        param.linearRampToValueAtTime(g, t);
+      }
+    }
+    // 窗外回到全增益 1（淡出侧末尾增益为 0，必须显式恢复；放在窗末后 1 样本）
+    param.setValueAtTime(1, toTime(p.end) + 1 / SAMPLE_RATE);
+  }
+}
 
 export class PlaybackEngine {
   private ctx: AudioContext | null = null;
@@ -72,6 +129,10 @@ export class PlaybackEngine {
       return buf;
     };
 
+    // 淡化计划与渲染器共用同一份 LUT 求值器，保证试听与导出逐样本对应同一效果状态
+    const fadePlans = buildClipFadePlans(doc);
+    const evaluator = new FadeGainEvaluator();
+
     for (const clip of doc.clips) {
       const [, end] = [clip.start, clip.start + clipLength(clip)];
       if (end <= fromSample) continue;
@@ -80,7 +141,16 @@ export class PlaybackEngine {
       src.buffer = bufferOf(clip.materialId);
       const gain = ctx.createGain();
       gain.gain.value = clip.gain;
-      src.connect(gain).connect(ctx.destination);
+      const fadeNode = ctx.createGain();
+      fadeNode.gain.value = 1;
+      scheduleClipFades(
+        fadeNode,
+        fadePlans.get(clip.id),
+        evaluator,
+        startCtxTime,
+        fromSample,
+      );
+      src.connect(gain).connect(fadeNode).connect(ctx.destination);
       // 播放头到达 clip.start 的上下文时刻；若从片段中间开始，偏移源起点
       const when = startCtxTime + (clip.start - fromSample) / SAMPLE_RATE;
       const skip = Math.max(0, fromSample - clip.start);

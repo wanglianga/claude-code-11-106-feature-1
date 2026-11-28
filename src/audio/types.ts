@@ -51,10 +51,35 @@ export interface Track {
   color: string;
 }
 
+/** 交叉淡化曲线：线性（1-t/t）或等功率（cos(πt/2)、sin(πt/2)） */
+export type CrossfadeCurve = 'linear' | 'equalPower';
+
+/**
+ * 交叉淡化效果：两个片段在节目重叠区内的接缝处理。
+ *
+ * 效果参数与素材 PCM 分开保存（素材永远不可变），并随 TimelineDoc 持久化：
+ * - firstClipId 为淡出侧（增益从 1 → 0），secondClipId 为淡入侧（0 → 1）
+ * - windowSamples 为淡化窗样本数 N，约束 N >= 2，且窗口必须完全落在有效重叠内
+ * - 窗内第 j 个样本的归一化位置 t = j/(N-1)，首尾样本严格对应 t=0 与 t=1
+ * - bypassed 为旁路试听：渲染/播放完全忽略本效果，接缝回到硬切叠加
+ * - effectVersion 每次参数变更递增，供代次校验，后台旧结果不得覆盖当前曲线
+ */
+export interface Crossfade {
+  id: string;
+  firstClipId: string;
+  secondClipId: string;
+  curve: CrossfadeCurve;
+  windowSamples: number;
+  bypassed: boolean;
+  effectVersion: number;
+}
+
 /** 时间线文档：可序列化、可整体持久化的编辑状态 */
 export interface TimelineDoc {
   tracks: Track[];
   clips: Clip[];
+  /** 交叉淡化效果集合；与素材 PCM 分离，仅保存参数与效果修订号 */
+  crossfades: Crossfade[];
   materials: MaterialMeta[];
   programName: string;
 }

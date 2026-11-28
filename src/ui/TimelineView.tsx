@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import type { WorkbenchStore } from '../state/store';
 import type { DeleteMode } from '../audio/timeline';
 import { SAMPLE_RATE, clipLength, clipProgramRange, formatSeconds } from '../audio/types';
+import { fadeWindowRegion } from '../audio/crossfade';
 
 const TRACK_HEIGHT = 84;
 const RULER_HEIGHT = 34;
@@ -229,6 +230,24 @@ export function TimelineView({ store }: { store: WorkbenchStore }): JSX.Element 
                         <span className="clip-meta">
                           [{c.sourceStart},{c.sourceEnd}) g={c.gain}
                         </span>
+                        {(snap.doc.crossfades ?? [])
+                          .filter((xf) => xf.firstClipId === c.id || xf.secondClipId === c.id)
+                          .map((xf) => {
+                            const region = fadeWindowRegion(snap.doc, xf);
+                            if (!region) return null;
+                            const side = xf.firstClipId === c.id ? 'out' : 'in';
+                            return (
+                              <span
+                                key={xf.id}
+                                className={`fade-window ${side} ${xf.bypassed ? 'bypassed' : ''}`}
+                                title={`交叉淡化 ${xf.curve} 窗${xf.windowSamples}样本${xf.bypassed ? '（旁路）' : ''}`}
+                                style={{
+                                  left: (region.start - c.start) * pxPerSample,
+                                  width: (region.end - region.start) * pxPerSample,
+                                }}
+                              />
+                            );
+                          })}
                       </div>
                     );
                   })}

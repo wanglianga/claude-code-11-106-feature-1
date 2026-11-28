@@ -11,8 +11,8 @@
  *   本方案：3 份快照 × 100 = 300 条描述 + 20 条前后位置命令
  *   回到第 15 步：载入第 10 步检查点，再严格重放 5 条命令
  */
-import type { Clip, TimelineDoc } from './types';
-import { applyChange, invertChange } from './timeline';
+import type { Clip, CrossfadeCurve, TimelineDoc } from './types';
+import { applyChange, invertChange, normalizeDoc } from './timeline';
 import type { ClipChange, DeleteMode, OpResult } from './timeline';
 import * as engine from './timeline';
 
@@ -34,7 +34,20 @@ export type OpSpec =
       rangeEnd: number;
       mode: DeleteMode;
       linkedTracks: string[];
-    };
+    }
+  | {
+      type: 'xfCreate';
+      id: string;
+      firstClipId: string;
+      secondClipId: string;
+      curve: CrossfadeCurve;
+      windowSamples: number;
+      bypassed: boolean;
+    }
+  | { type: 'xfRemove'; xfId: string }
+  | { type: 'xfCurve'; xfId: string; curve: CrossfadeCurve }
+  | { type: 'xfWindow'; xfId: string; windowSamples: number }
+  | { type: 'xfBypass'; xfId: string; bypassed: boolean };
 
 export interface AppliedEntry {
   label: string;
@@ -94,6 +107,23 @@ export function dispatchSpec(doc: TimelineDoc, spec: OpSpec): OpResult {
         spec.mode,
         spec.linkedTracks,
       );
+    case 'xfCreate':
+      return engine.createCrossfade(doc, {
+        id: spec.id,
+        firstClipId: spec.firstClipId,
+        secondClipId: spec.secondClipId,
+        curve: spec.curve,
+        windowSamples: spec.windowSamples,
+        bypassed: spec.bypassed,
+      });
+    case 'xfRemove':
+      return engine.removeCrossfade(doc, spec.xfId);
+    case 'xfCurve':
+      return engine.setCrossfadeCurve(doc, spec.xfId, spec.curve);
+    case 'xfWindow':
+      return engine.setCrossfadeWindow(doc, spec.xfId, spec.windowSamples);
+    case 'xfBypass':
+      return engine.setCrossfadeBypassed(doc, spec.xfId, spec.bypassed);
   }
 }
 
@@ -115,9 +145,10 @@ export class EditorHistory {
   private current: TimelineDoc;
 
   constructor(initial: TimelineDoc) {
-    this.current = structuredClone(initial);
+    const normalized = normalizeDoc(initial);
+    this.current = structuredClone(normalized);
     this.log = {
-      checkpoints: [{ step: 0, doc: structuredClone(initial) }],
+      checkpoints: [{ step: 0, doc: structuredClone(normalized) }],
       entries: [],
       rejections: [],
     };
@@ -276,11 +307,15 @@ export class EditorHistory {
   }
 
   static fromLog(log: HistoryLog): EditorHistory {
-    const initial = log.checkpoints.find((cp) => cp.step === 0)?.doc;
+    const normalizedLog: HistoryLog = {
+      ...structuredClone(log),
+      checkpoints: log.checkpoints.map((cp) => ({ step: cp.step, doc: normalizeDoc(cp.doc) })),
+    };
+    const initial = normalizedLog.checkpoints.find((cp) => cp.step === 0)?.doc;
     if (!initial) throw new Error('历史日志缺少初始检查点');
     const h = new EditorHistory(initial);
-    h.log = structuredClone(log);
-    const target = Math.min(log.cursor ?? log.entries.length, log.entries.length);
+    h.log = normalizedLog;
+    const target = Math.min(normalizedLog.cursor ?? normalizedLog.entries.length, normalizedLog.entries.length);
     h.current = h.snapshotAt(target);
     h.cursor = target;
     return h;

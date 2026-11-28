@@ -9,6 +9,8 @@
  */
 import {
   Clip,
+  Crossfade,
+  CrossfadeCurve,
   MaterialMeta,
   TimelineDoc,
   Track,
@@ -17,6 +19,12 @@ import {
   isIntSample,
   makeId,
 } from './types';
+import {
+  MIN_FADE_SAMPLES,
+  fadeWindowRegion,
+  programOverlap,
+  validateCrossfadeDoc,
+} from './crossfade';
 
 export interface ClipChange {
   /** 变更前存在、变更后消失的片段（含被拆分的原片段） */
@@ -25,6 +33,12 @@ export interface ClipChange {
   added: Clip[];
   /** 同一 id 片段的前后值 */
   updated: Array<{ before: Clip; after: Clip }>;
+  /** 交叉淡化效果的差值：效果与素材 PCM 分离，逆操作按 id 完整复原 */
+  crossfades: {
+    added: Crossfade[];
+    removed: Crossfade[];
+    updated: Array<{ before: Crossfade; after: Crossfade }>;
+  };
   /** 轨道变更（建轨、锁轨、重命名），保证差值回放不丢轨道状态 */
   tracks: {
     added: Track[];
@@ -41,6 +55,10 @@ export class OpError extends Error {}
 
 function cloneClip(c: Clip): Clip {
   return { ...c };
+}
+
+function cloneXf(x: Crossfade): Crossfade {
+  return { ...x };
 }
 
 function fail(reason: string): OpResult {
@@ -65,10 +83,16 @@ export function validateSourceRange(
 }
 
 /**
- * 在一份草稿上执行修改，并按 id diff 出 ClipChange（片段与轨道都覆盖）。
+ * 在一份草稿上执行修改，并按 id diff 出 ClipChange（片段、交叉淡化与轨道都覆盖）。
  * 引擎各操作共用此入口，保证逆操作记录完整（含拆分的原片段与两个子片段）。
+ *
+ * 提交前对草稿重验全部交叉淡化不变量：移动/裁短/拆分/删除改变重叠后，
+ * 任一效果失效或淡化窗相碰 => 整次拒绝，返回失败且 prev 文档保持原样。
  */
 function commit(prev: TimelineDoc, draft: TimelineDoc): OpResult {
+  const xfProblem = validateCrossfadeDoc(draft);
+  if (xfProblem) return fail(xfProblem);
+
   const beforeMap = new Map(prev.clips.map((c) => [c.id, c]));
   const afterMap = new Map(draft.clips.map((c) => [c.id, c]));
   const removed: Clip[] = [];
@@ -83,6 +107,22 @@ function commit(prev: TimelineDoc, draft: TimelineDoc): OpResult {
   }
   for (const [id, c] of afterMap) {
     if (!beforeMap.has(id)) added.push(cloneClip(c));
+  }
+
+  const xfBefore = new Map((prev.crossfades ?? []).map((x) => [x.id, x]));
+  const xfAfter = new Map((draft.crossfades ?? []).map((x) => [x.id, x]));
+  const xfAdded: Crossfade[] = [];
+  const xfRemoved: Crossfade[] = [];
+  const xfUpdated: ClipChange['crossfades']['updated'] = [];
+  for (const [id, x] of xfBefore) {
+    const after = xfAfter.get(id);
+    if (!after) xfRemoved.push(cloneXf(x));
+    else if (JSON.stringify(x) !== JSON.stringify(after)) {
+      xfUpdated.push({ before: cloneXf(x), after: cloneXf(after) });
+    }
+  }
+  for (const [id, x] of xfAfter) {
+    if (!xfBefore.has(id)) xfAdded.push(cloneXf(x));
   }
 
   const trackBefore = new Map(prev.tracks.map((t) => [t.id, t]));
@@ -108,6 +148,7 @@ function commit(prev: TimelineDoc, draft: TimelineDoc): OpResult {
       removed,
       added,
       updated,
+      crossfades: { added: xfAdded, removed: xfRemoved, updated: xfUpdated },
       tracks: { added: trackAdded, removed: trackRemoved, updated: trackUpdated },
     },
   };
@@ -227,6 +268,10 @@ export function trimClipSource(
  * - 子片段 A 继承原片段起点，源区间截到拆分点
  * - 子片段 B 从拆分点开始，源区间接剩余部分
  * 原片段进入 removed，两个子片段进入 added，逆操作可完整复原三者关系。
+ *
+ * 交叉淡化同次处理：引用被拆片段的效果，其淡化窗完整落在哪个子片段就迁移到哪个
+ * 子片段（效果 id、曲线、窗长与 effectVersion 保持不变）；拆分点落在淡化窗内部
+ * （没有任何一个子片段能完整容纳窗口）则整次拒绝，要求先缩短窗口，绝不截断效果。
  */
 export function splitClip(prev: TimelineDoc, clipId: string, atProgramSample: number): OpResult {
   const clip = getClip(prev, clipId);
@@ -236,6 +281,19 @@ export function splitClip(prev: TimelineDoc, clipId: string, atProgramSample: nu
   if (!isIntSample(atProgramSample) || atProgramSample <= pStart || atProgramSample >= pEnd) {
     return fail('拆分点必须落在片段内部（整数样本）');
   }
+
+  // 预检：拆分点不得切入任何引用本片段的淡化窗
+  for (const xf of prev.crossfades ?? []) {
+    if (xf.firstClipId !== clipId && xf.secondClipId !== clipId) continue;
+    const region = fadeWindowRegion(prev, xf);
+    if (region && region.start < atProgramSample && atProgramSample < region.end) {
+      return fail(
+        `拆分点落在交叉淡化 ${xf.id} 的淡化窗内（窗 [${region.start}, ${region.end})），` +
+          '请先缩短淡化窗再拆分，效果不允许被截断',
+      );
+    }
+  }
+
   const offset = atProgramSample - pStart;
   const splitSource = clip.sourceStart + offset;
   const first: Clip = {
@@ -250,7 +308,20 @@ export function splitClip(prev: TimelineDoc, clipId: string, atProgramSample: nu
     start: atProgramSample,
   };
   const rest = prev.clips.filter((c) => c.id !== clipId);
-  return commit(prev, { ...prev, clips: [...rest, first, second] });
+
+  // 迁移引用：淡化窗完全位于拆分点之前（region.end <= at）=> first；之后 => second
+  const crossfades = (prev.crossfades ?? []).map((xf) => {
+    if (xf.firstClipId !== clipId && xf.secondClipId !== clipId) return xf;
+    const region = fadeWindowRegion(prev, xf);
+    const targetId = region && region.start >= atProgramSample ? second.id : first.id;
+    return {
+      ...xf,
+      firstClipId: xf.firstClipId === clipId ? targetId : xf.firstClipId,
+      secondClipId: xf.secondClipId === clipId ? targetId : xf.secondClipId,
+    };
+  });
+
+  return commit(prev, { ...prev, clips: [...rest, first, second], crossfades });
 }
 
 export type DeleteMode = 'blank' | 'ripple';
@@ -297,6 +368,15 @@ export function deleteRange(
     }
     if (isLocked(prev, clip.trackId)) {
       return fail(`删除触及锁定轨道上的片段（${clip.id}），操作被整次拒绝`);
+    }
+    // 被切开/移除的片段若参与交叉淡化，整次拒绝：不允许效果在删除中悄悄丢失或截断
+    const usedBy = (prev.crossfades ?? []).some(
+      (xf) => xf.firstClipId === clip.id || xf.secondClipId === clip.id,
+    );
+    if (usedBy) {
+      return fail(
+        `删除区触及参与交叉淡化的片段（${clip.id}），请先删除或缩短相关淡化效果，操作整次拒绝`,
+      );
     }
   }
 
@@ -381,10 +461,21 @@ export function checkClipIntegrity(doc: TimelineDoc): string[] {
   for (const c of doc.clips) {
     if (!trackIds.has(c.trackId)) problems.push(`片段 ${c.id} 引用了不存在的轨道 ${c.trackId}`);
   }
+  // 交叉淡化不变量（几何、角色唯一、淡化窗碰撞）
+  const xfProblem = validateCrossfadeDoc(doc);
+  if (xfProblem) problems.push(xfProblem);
+  const xfIds = new Set<string>();
+  for (const xf of doc.crossfades ?? []) {
+    if (xfIds.has(xf.id)) problems.push(`交叉淡化 id 重复: ${xf.id}`);
+    xfIds.add(xf.id);
+    if (!Number.isInteger(xf.effectVersion) || xf.effectVersion < 1) {
+      problems.push(`交叉淡化 ${xf.id} 的 effectVersion 非法`);
+    }
+  }
   return problems;
 }
 
-/** 逆放一个 ClipChange：added 移除、removed 还原、updated 恢复前值（片段与轨道同理） */
+/** 逆放一个 ClipChange：added 移除、removed 还原、updated 恢复前值（片段、淡化、轨道同理） */
 export function invertChange(change: ClipChange): ClipChange {
   return {
     removed: change.added.map(cloneClip),
@@ -393,6 +484,14 @@ export function invertChange(change: ClipChange): ClipChange {
       before: cloneClip(after),
       after: cloneClip(before),
     })),
+    crossfades: {
+      added: change.crossfades.removed.map(cloneXf),
+      removed: change.crossfades.added.map(cloneXf),
+      updated: change.crossfades.updated.map(({ before, after }) => ({
+        before: cloneXf(after),
+        after: cloneXf(before),
+      })),
+    },
     tracks: {
       added: change.tracks.removed.map((t) => ({ ...t })),
       removed: change.tracks.added.map((t) => ({ ...t })),
@@ -404,7 +503,7 @@ export function invertChange(change: ClipChange): ClipChange {
   };
 }
 
-/** 正向应用一个 ClipChange（回放命令时使用），片段与轨道分别按 id 套用 */
+/** 正向应用一个 ClipChange（回放命令时使用），片段、交叉淡化与轨道分别按 id 套用 */
 export function applyChange(prev: TimelineDoc, change: ClipChange): TimelineDoc {
   const removeIds = new Set(change.removed.map((c) => c.id));
   const addedMap = new Map(change.added.map((c) => [c.id, c]));
@@ -416,6 +515,18 @@ export function applyChange(prev: TimelineDoc, change: ClipChange): TimelineDoc 
   }
   for (const [id, c] of addedMap) {
     if (!clips.some((x) => x.id === id)) clips.push(cloneClip(c));
+  }
+
+  const xfRemove = new Set(change.crossfades.removed.map((x) => x.id));
+  const xfAdded = new Map(change.crossfades.added.map((x) => [x.id, x]));
+  const xfUpdate = new Map(change.crossfades.updated.map((u) => [u.after.id, u.after]));
+  const crossfades: Crossfade[] = [];
+  for (const x of prev.crossfades ?? []) {
+    if (xfRemove.has(x.id)) continue;
+    crossfades.push(cloneXf(xfUpdate.get(x.id) ?? x));
+  }
+  for (const [id, x] of xfAdded) {
+    if (!crossfades.some((y) => y.id === id)) crossfades.push(cloneXf(x));
   }
 
   const trackRemove = new Set(change.tracks.removed.map((t) => t.id));
@@ -430,11 +541,154 @@ export function applyChange(prev: TimelineDoc, change: ClipChange): TimelineDoc 
     if (!tracks.some((x) => x.id === id)) tracks.push({ ...t });
   }
 
-  return { ...prev, clips, tracks };
+  return { ...prev, clips, crossfades, tracks };
 }
 
 export function emptyDoc(programName: string): TimelineDoc {
-  return { tracks: [], clips: [], materials: [], programName };
+  return { tracks: [], clips: [], crossfades: [], materials: [], programName };
+}
+
+/**
+ * 规范化持久化文档：补齐旧版本可能缺失的 crossfades 字段（深拷贝，不改入参）。
+ * 用于打开历史工程/恢复历史日志，保证后续渲染与校验不会读到 undefined。
+ */
+export function normalizeDoc(doc: TimelineDoc): TimelineDoc {
+  const clone = structuredClone(doc);
+  if (!Array.isArray(clone.crossfades)) clone.crossfades = [];
+  return clone;
+}
+
+// ---------- 交叉淡化效果操作（效果与素材 PCM 分离；锁轨/几何/碰撞整次拒绝） ----------
+
+/** 任一参与片段所在轨道被锁 => 效果操作整次拒绝 */
+function crossfadeLockError(doc: TimelineDoc, firstClipId: string, secondClipId: string): string | null {
+  const a = doc.clips.find((c) => c.id === firstClipId);
+  const b = doc.clips.find((c) => c.id === secondClipId);
+  if (!a || !b) return '交叉淡化引用的片段不存在';
+  if (isLocked(doc, a.trackId) || isLocked(doc, b.trackId)) {
+    return '参与交叉淡化的片段位于锁定轨道，效果编辑被整次拒绝';
+  }
+  return null;
+}
+
+/**
+ * 新建交叉淡化。窗口必须 >=2 且不超过两片段的有效重叠；
+ * 角色唯一与淡化窗碰撞由 commit 内的全量重验把关，失败整次拒绝。
+ */
+export function createCrossfade(
+  prev: TimelineDoc,
+  spec: {
+    firstClipId: string;
+    secondClipId: string;
+    curve: CrossfadeCurve;
+    windowSamples: number;
+    bypassed?: boolean;
+    /** 历史严格重放时注入确定性 id 与版本，正常编辑缺省由引擎生成 */
+    id?: string;
+    effectVersion?: number;
+  },
+): OpResult {
+  const lockErr = crossfadeLockError(prev, spec.firstClipId, spec.secondClipId);
+  if (lockErr) return fail(lockErr);
+  if (!Number.isInteger(spec.windowSamples) || spec.windowSamples < MIN_FADE_SAMPLES) {
+    return fail(`淡化窗至少 ${MIN_FADE_SAMPLES} 个样本`);
+  }
+  if (spec.curve !== 'linear' && spec.curve !== 'equalPower') {
+    return fail('曲线只能是 linear 或 equalPower');
+  }
+  if (spec.id && (prev.crossfades ?? []).some((x) => x.id === spec.id)) {
+    return fail(`交叉淡化 id 已存在: ${spec.id}`);
+  }
+  const xf: Crossfade = {
+    id: spec.id ?? makeId('xf'),
+    firstClipId: spec.firstClipId,
+    secondClipId: spec.secondClipId,
+    curve: spec.curve,
+    windowSamples: spec.windowSamples,
+    bypassed: spec.bypassed ?? false,
+    effectVersion: spec.effectVersion ?? 1,
+  };
+  return commit(prev, { ...prev, crossfades: [...(prev.crossfades ?? []), xf] });
+}
+
+/** 删除交叉淡化（锁轨拒绝）；片段与素材不受影响 */
+export function removeCrossfade(prev: TimelineDoc, xfId: string): OpResult {
+  const xf = (prev.crossfades ?? []).find((x) => x.id === xfId);
+  if (!xf) return fail('交叉淡化不存在');
+  const lockErr = crossfadeLockError(prev, xf.firstClipId, xf.secondClipId);
+  if (lockErr) return fail(lockErr);
+  return commit(prev, {
+    ...prev,
+    crossfades: (prev.crossfades ?? []).filter((x) => x.id !== xfId),
+  });
+}
+
+/** 替换交叉淡化参数的公共入口：每次成功修改递增 effectVersion，旧后台结果据此作废 */
+function mutateCrossfade(
+  prev: TimelineDoc,
+  xfId: string,
+  patch: Partial<Pick<Crossfade, 'curve' | 'windowSamples' | 'bypassed' | 'firstClipId' | 'secondClipId'>>,
+): OpResult {
+  const xf = (prev.crossfades ?? []).find((x) => x.id === xfId);
+  if (!xf) return fail('交叉淡化不存在');
+  const nextFirst = patch.firstClipId ?? xf.firstClipId;
+  const nextSecond = patch.secondClipId ?? xf.secondClipId;
+  const lockErr = crossfadeLockError(prev, nextFirst, nextSecond);
+  if (lockErr) return fail(lockErr);
+  const nextWindow = patch.windowSamples ?? xf.windowSamples;
+  if (!Number.isInteger(nextWindow) || nextWindow < MIN_FADE_SAMPLES) {
+    return fail(`淡化窗至少 ${MIN_FADE_SAMPLES} 个样本`);
+  }
+  const nextCurve = patch.curve ?? xf.curve;
+  if (nextCurve !== 'linear' && nextCurve !== 'equalPower') {
+    return fail('曲线只能是 linear 或 equalPower');
+  }
+  const crossfades = (prev.crossfades ?? []).map((x) =>
+    x.id === xfId
+      ? {
+          ...x,
+          ...patch,
+          curve: nextCurve,
+          windowSamples: nextWindow,
+          effectVersion: x.effectVersion + 1,
+        }
+      : x,
+  );
+  return commit(prev, { ...prev, crossfades });
+}
+
+/** 切换曲线（linear <-> equalPower），effectVersion 递增 */
+export function setCrossfadeCurve(
+  prev: TimelineDoc,
+  xfId: string,
+  curve: CrossfadeCurve,
+): OpResult {
+  return mutateCrossfade(prev, xfId, { curve });
+}
+
+/** 调整淡化窗长度；超过有效重叠或与相邻窗相碰时整次拒绝，要求缩短 */
+export function setCrossfadeWindow(prev: TimelineDoc, xfId: string, windowSamples: number): OpResult {
+  return mutateCrossfade(prev, xfId, { windowSamples });
+}
+
+/**
+ * 旁路/取消旁路：旁路时渲染与播放完全忽略本效果（硬切叠加），
+ * 但几何约束仍持续生效，取消旁路即可恢复同一效果状态。
+ */
+export function setCrossfadeBypassed(prev: TimelineDoc, xfId: string, bypassed: boolean): OpResult {
+  return mutateCrossfade(prev, xfId, { bypassed });
+}
+
+/** 两片段有效重叠的样本数（无重叠或片段缺失返回 0），供界面限制可拖淡化窗上限 */
+export function effectiveOverlapSamples(
+  doc: TimelineDoc,
+  firstClipId: string,
+  secondClipId: string,
+): number {
+  const a = doc.clips.find((c) => c.id === firstClipId);
+  const b = doc.clips.find((c) => c.id === secondClipId);
+  if (!a || !b) return 0;
+  return programOverlap(a, b)?.length ?? 0;
 }
 
 export type { Track };

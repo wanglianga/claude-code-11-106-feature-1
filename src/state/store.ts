@@ -22,12 +22,18 @@ import {
   addTrack,
   checkClipIntegrity,
   createClip,
+  createCrossfade,
   deleteRange,
+  effectiveOverlapSamples,
   emptyDoc,
   moveClip,
   programLength,
+  removeCrossfade,
   renameTrack,
   setClipGain,
+  setCrossfadeBypassed,
+  setCrossfadeCurve,
+  setCrossfadeWindow,
   setTrackLocked,
   splitClip,
   trimClipSource,
@@ -367,6 +373,41 @@ export class WorkbenchStore {
     return this.run('拆分片段', { type: 'split', clipId, at });
   }
 
+  // ---------- 交叉淡化（效果与素材 PCM 分离；每次成功编辑 bump 代次，旧试听/渲染作废） ----------
+  createCrossfade(spec: {
+    firstClipId: string;
+    secondClipId: string;
+    curve: 'linear' | 'equalPower';
+    windowSamples: number;
+    bypassed?: boolean;
+  }): OpResult {
+    return this.run('新建交叉淡化', {
+      type: 'xfCreate',
+      id: makeId('xf'),
+      firstClipId: spec.firstClipId,
+      secondClipId: spec.secondClipId,
+      curve: spec.curve,
+      windowSamples: spec.windowSamples,
+      bypassed: spec.bypassed ?? false,
+    });
+  }
+
+  removeCrossfade(xfId: string): OpResult {
+    return this.run('删除交叉淡化', { type: 'xfRemove', xfId });
+  }
+
+  setCrossfadeCurve(xfId: string, curve: 'linear' | 'equalPower'): OpResult {
+    return this.run('切换淡化曲线', { type: 'xfCurve', xfId, curve });
+  }
+
+  setCrossfadeWindow(xfId: string, windowSamples: number): OpResult {
+    return this.run('调整淡化窗', { type: 'xfWindow', xfId, windowSamples });
+  }
+
+  setCrossfadeBypassed(xfId: string, bypassed: boolean): OpResult {
+    return this.run(bypassed ? '旁路淡化' : '恢复淡化', { type: 'xfBypass', xfId, bypassed });
+  }
+
   deleteSelection(): OpResult {
     if (!this.selection) return { ok: false, reason: '没有选区' };
     const s = this.selection;
@@ -596,4 +637,10 @@ export {
   splitClip,
   trimClipSource,
   renameTrack,
+  createCrossfade,
+  removeCrossfade,
+  setCrossfadeCurve,
+  setCrossfadeWindow,
+  setCrossfadeBypassed,
+  effectiveOverlapSamples,
 };
